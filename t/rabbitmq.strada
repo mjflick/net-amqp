@@ -1,0 +1,252 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Against RabbitMQ. NET_AMQP_TEST_URI names a server where queues that begin with "strada-test." may be made and deleted;
+# NET_AMQP_TEST_TLS one with TLS and NET_AMQP_TEST_CA the file of its authority. Without them there is nothing to do
+use Net::AMQP::Client;
+use Net::AMQP::Client::Wire;
+use IO::Socket::SSL;
+use Test;
+
+our str $P = "";
+
+func bodies(scalar $ch, str $q, int $max = 100) str {
+    my array @l = ();
+    while ($max-- > 0 && defined(my $m = $ch->get($q))) { push(@l, $m->body()); $m->ack(); }
+    return join("|", @l);
+}
+
+func queues(scalar $c) void {
+    my $ch = $c->channel();
+    my $q = $ch->queue_declare("", exclusive => 1);
+    Test::like($q->{"queue"}, "^amq\\.gen", "a name from the server");
+    Test::is($q->{"messages"} . $q->{"consumers"}, "00");
+    my str $n = $q->{"queue"};
+    $ch->publish("", $n, "one");
+    $ch->publish("", $n, "");
+    $ch->publish("", $n, "\0\xFF" . core::byte(200));
+    Test::is(length(bodies($ch, $n)), length("one||") + 2 + core::byte_length("\xFF"));
+    Test::ok(!defined($ch->get($n)), "the queue is empty");
+    $ch->publish("", $n, "caf\x{E9}", content_type => "text/plain", headers => { "i" => 5, "l" => 5000000000, "neg" => -3, "s" => "5", "d" => 1.5, "u" => undef, "h" => { "a" => [1, "x", [2]] }, "b" => Net::AMQP::Client::boolean("yes"), "t" => Net::AMQP::Client::timestamp(1700000000) },
+        priority => 3, correlation_id => "c1", reply_to => "r", expiration => 60000, message_id => "m", timestamp => 1700000001, type => "ty", app_id => "ap", persistent => 1, content_encoding => "utf-8");
+    my $m = $ch->get($n, no_ack => 1);
+    my str $b = $m->body();
+    Test::is(core::byte_length($b), 5);
+    utf8::decode($b);
+    Test::is($b, "caf\x{E9}", "text is sent as UTF-8");
+    my $h = $m->headers();
+    Test::is(join(" ", $h->{"i"}, $h->{"l"}, $h->{"neg"}, $h->{"s"}, $h->{"d"}, defined($h->{"u"}) ? "?" : "undef", $h->{"h"}->{"a"}->[2]->[0], $h->{"b"}, $h->{"t"}), "5 5000000000 -3 5 1.5 undef 2 1 1700000000", "headers");
+    Test::is(join(" ", map { $_ . "=" . $m->property($_); } grep { $_ ne "headers" && defined($m->property($_)); } Net::AMQP::Client::Wire::property_names()),
+        "content_type=text/plain content_encoding=utf-8 delivery_mode=2 priority=3 correlation_id=c1 reply_to=r expiration=60000 message_id=m timestamp=1700000001 type=ty app_id=ap", "properties");
+    Test::is($m->exchange() . "," . ($m->routing_key() eq $n) . $m->redelivered(), ",10");
+    Test::throws(func () { $m->ack(); }, "no_ack");
+    foreach my int $size (131064, 131065, 131072, 3000000) {
+        my str $x = core::random_bytes(1000) x (int($size / 1000) + 1);
+        $x = core::byte_substr($x, 0, $size);
+        $ch->publish("", $n, $x);
+        Test::ok($ch->get($n)->body() eq $x, $size . " bytes");
+    }
+    foreach my int $i (1 .. 3) { $ch->publish("", $n, $i); }
+    my $ch2 = $c->channel();
+    Test::is($ch2->queue_declare($n, passive => 1, exclusive => 1)->{"queue"}, $n);
+    Test::is($ch->queue_delete($n), 3);
+    my str $e = $P . "x";
+    $ch->exchange_declare($e, "topic", auto_delete => 0);
+    $ch->exchange_declare($e . "2", "fanout");
+    $ch->exchange_bind($e . "2", $e, "#");
+    $ch->queue_declare($P . "a", exclusive => 1, arguments => { "x-max-length" => 2, "x-overflow" => "reject-publish" });
+    $ch->queue_declare($P . "b", exclusive => 1);
+    $ch->queue_bind($P . "a", $e, "log.*");
+    $ch->queue_bind($P . "b", $e . "2");
+    $ch->publish($e, "log.x", "1");
+    $ch->publish($e, "other", "2");
+    Test::is(bodies($ch, $P . "a") . " " . bodies($ch, $P . "b"), "1 1|2", "exchanges");
+    $ch->queue_unbind($P . "a", $e, "log.*");
+    Test::throws(func () { $ch->publish_confirmed("", $P . "nowhere", "x"); }, "no queue took the message for '.*nowhere': 312 NO_ROUTE");
+    foreach my int $i (1 .. 2) { $ch->publish_confirmed("", $P . "a", "x"); }
+    Test::throws(func () { $ch->publish_confirmed("", $P . "a", "x"); }, "the server refused 1 message", "a full queue");
+    $ch->exchange_unbind($e . "2", $e, "#");
+    $ch->exchange_delete($e);
+    $ch->exchange_delete($e . "2", if_unused => 0);
+    Test::throws(func () { $ch2->queue_declare($P . "a", exclusive => 1); }, "406 PRECONDITION_FAILED");
+    Test::is($ch2->is_open() . $ch2->close_code(), "0406", "the channel is closed");
+    Test::throws(func () { $ch2->get($P . "a"); }, "the channel is closed: 406");
+    $ch2->close();
+    $ch2 = $c->channel();
+    $ch2->publish($P . "no-exchange", "k", "x");
+    core::usleep(200000);
+    Test::throws(func () { $ch2->publish("", $P . "a", "x"); }, "channel is closed: 404 NOT_FOUND - no exchange", "the news comes with the next call");
+    $ch->close();
+    Test::is($ch->is_open() . $c->is_open(), "01");
+}
+
+func confirms(scalar $c) void {
+    my $ch = $c->channel();
+    my str $q = $ch->queue_declare("", exclusive => 1)->{"queue"};
+    Test::throws(func () { $ch->wait_for_confirms(); }, "confirm_select first");
+    $ch->confirm_select();
+    my int $n = 0;
+    foreach my int $i (1 .. 2000) { $n = $ch->publish("", $q, "m" . $i, mandatory => 1); }
+    Test::is($n, 2000);
+    $ch->wait_for_confirms();
+    Test::is($ch->unconfirmed(), 0, "2000 confirms");
+    Test::is($ch->queue_declare($q, passive => 1)->{"messages"}, 2000);
+    $ch->publish("", $P . "nowhere", "back", mandatory => 1, message_id => "id7");
+    $ch->wait_for_confirms(5);
+    my array @r = $ch->returned();
+    Test::is(scalar(@r) . $r[0]->body() . $r[0]->property("message_id") . $r[0]->return_code() . $r[0]->return_text(), "1backid7312NO_ROUTE", "returned");
+    Test::throws(func () { $r[0]->ack(); }, "came back");
+    Test::is(scalar(my @none = $ch->returned()), 0);
+    my $tx = $c->channel();
+    $tx->tx_select();
+    $tx->publish("", $q, "t1");
+    $tx->tx_rollback();
+    $tx->publish("", $q, "t2");
+    $tx->tx_commit();
+    Test::is($ch->queue_declare($q, passive => 1)->{"messages"}, 2001, "transactions");
+}
+
+func consumers(scalar $c) void {
+    my $ch = $c->channel();
+    my str $q = $P . "work";
+    $ch->queue_declare($P . "dead", exclusive => 1);
+    $ch->queue_declare($q, exclusive => 1, arguments => { "x-dead-letter-exchange" => "", "x-dead-letter-routing-key" => $P . "dead" });
+    foreach my int $i (1 .. 10) { $ch->publish("", $q, "" . $i); }
+    $ch->qos(3);
+    my str $tag = $ch->consume($q);
+    my array @m = ();
+    while (defined(my $m = $ch->next(0.3))) { push(@m, $m); }
+    Test::is(join(",", map { $_->body(); } @m), "1,2,3", "no more than qos allows");
+    Test::is($m[0]->consumer_tag(), $tag);
+    $m[0]->ack();
+    $m[1]->reject();
+    $m[2]->requeue();
+    Test::throws(func () { $m[2]->ack(); }, "answered already");
+    core::usleep(100000);
+    @m = ($ch->next(5), $ch->next(5), $ch->next(5));
+    Test::is(join(",", sort(map { $_->body() . ":" . $_->redelivered(); } @m)), "3:1,4:0,5:0", "put back");
+    $ch->ack($m[2]->delivery_tag(), 1);
+    $ch->cancel($tag);
+    Test::throws(func () { $ch->next(1); }, "no consumer without on_message");
+    Test::is(bodies($ch, $P . "dead"), "2", "rejected");
+    core::usleep(100000);
+    Test::is(join(",", sort { $a <=> $b } split("\\|", bodies($ch, $q))), "6,7,8,9,10", "what was not given out went back");
+
+    my array @got = ();
+    foreach my int $i (1 .. 5) { $ch->publish("", $q, $i); }
+    my $cb = func ($m) { push(@got, $m->body()); $m->ack(); if (scalar(@got) == 3) { $c->stop(); } if ($m->body() eq "bad") { throw "cannot do this"; } };
+    $ch->consume($q, on_message => $cb, tag => "mine");
+    $c->run();
+    Test::is(join(",", @got), "1,2,3", "run and stop");
+    while (scalar(@got) < 5) { $c->wait(1); }
+    Test::is($c->wait(0), 0);
+    $ch->publish("", $q, "bad");
+    Test::throws(func () { $c->wait(5); }, "cannot do this", "an exception comes through");
+    Test::throws(func () { $ch->consume($q, tag => "mine"); }, "'mine' already");
+    # an answer on request
+    my $cl = $c->channel();
+    $cl->consume("amq.rabbitmq.reply-to", no_ack => 1);
+    $ch->cancel("mine");
+    $ch->consume($q, on_message => func ($m) { $m->reply(uc($m->body())); $m->ack(); });
+    $cl->publish("", $q, "question", reply_to => "amq.rabbitmq.reply-to", correlation_id => "77");
+    $c->wait(5);
+    my $a = $cl->next(5);
+    Test::is($a->body() . $a->property("correlation_id"), "QUESTION77", "question and answer");
+    # the queue goes away
+    my $z = $c->channel();
+    $z->queue_declare($P . "z", exclusive => 1);
+    $z->consume($P . "z");
+    $ch->queue_delete($P . "z");
+    Test::throws(func () { $z->next(5); }, "the server ended the consumer");
+    # answered twice
+    my $w = $c->channel();
+    $w->queue_declare($P . "w", exclusive => 1);
+    $w->publish("", $P . "w", "x");
+    $w->consume($P . "w", on_message => func ($m) { $w->ack($m->delivery_tag()); $w->ack($m->delivery_tag()); });
+    Test::throws(func () { $c->run(); }, "closed a channel with a consumer: 406");
+    # not answered, and again
+    my $u = $c->channel();
+    $u->queue_declare($P . "u", exclusive => 1);
+    $u->publish("", $P . "u", "x");
+    $u->get($P . "u");
+    $u->recover();
+    Test::is($u->get($P . "u")->redelivered(), 1, "recover");
+}
+
+func connection(str $uri) void {
+    my str $bad = $uri;
+    $bad =~ s/:[^:@]*@/:wrong@/;
+    Test::throws(func () { Net::AMQP::Client->new(uri => $bad); }, "403 ACCESS_REFUSED");
+    $bad = $uri;
+    $bad =~ s{/[^/]*$}{/no%2fsuch};
+    Test::throws(func () { Net::AMQP::Client->new(uri => $bad); }, "530 NOT_ALLOWED - vhost no/such");
+    my $c = Net::AMQP::Client->new(uri => $uri, heartbeat => 1, name => "a test");
+    Test::is($c->server()->{"product"} . ($c->server()->{"capabilities"}->{"basic.nack"}), "RabbitMQ1");
+    my $ch = $c->channel();
+    my str $q = $ch->queue_declare("", exclusive => 1)->{"queue"};
+    $ch->consume($q);
+    my int $t = core::mono_ms();
+    Test::ok(!defined($ch->next(4)));
+    $t = core::mono_ms() - $t;
+    Test::ok($t >= 3990 && $t < 6000 && $c->is_open(), "alive after four heartbeats");
+    core::sleep(5);
+    Test::throws(func () { while (1) { $ch->next(5); } }, "hung up|silent|broke", "the server gave up after too much silence");
+    Test::throws(func () { $c->channel(); }, "the connection is closed: ");
+    $c->close();
+    $c = Net::AMQP::Client->new(uri => $uri, max_message => 1000);
+    $ch = $c->channel();
+    $q = $ch->queue_declare("", exclusive => 1)->{"queue"};
+    $ch->publish("", $q, "x" x 1001);
+    Test::throws(func () { $ch->get($q); }, "a message of 1001 bytes, max_message is 1000");
+    $c = Net::AMQP::Client->new(uri => $uri);
+    foreach my int $i (1 .. 50) { $c->channel(); }
+    $ch = $c->channel();
+    $ch->close();
+    Test::is($c->channel()->{"c"}->{"n"}, $ch->{"c"}->{"n"}, "a number is used again");
+    $c->close();
+    $c->close();
+    Test::throws(func () { $ch->publish("", "x", "y"); }, "closed");
+}
+
+func tls(str $uri) void {
+    Test::throws(func () { Net::AMQP::Client->new(uri => $uri); }, "no TLS with ", "an unknown authority");
+    my $c = Net::AMQP::Client->new(uri => $uri, tls => { SSL_ca_file => core::getenv("NET_AMQP_TEST_CA") });
+    my $ch = $c->channel();
+    my str $q = $ch->queue_declare("", exclusive => 1)->{"queue"};
+    my str $x = core::random_bytes(1000) x 2000;
+    $ch->publish_confirmed("", $q, $x);
+    $ch->consume($q);
+    Test::ok($ch->next(20)->body() eq $x, "2 MB with TLS");
+    Test::ok(!defined($ch->next(0.2)));
+    $c->close();
+}
+
+func main() int {
+    my $uri = core::getenv("NET_AMQP_TEST_URI");
+    if (!defined($uri) || $uri eq "") { return Test::skip_all("NET_AMQP_TEST_URI is not set"); }
+    $P = "strada-test." . core::getpid() . ".";
+    try {
+        my $c = Net::AMQP::Client->new(uri => $uri);
+        queues($c);
+        confirms($c);
+        consumers($c);
+        $c->close();
+        connection($uri);
+        if (defined(core::getenv("NET_AMQP_TEST_TLS"))) { tls(core::getenv("NET_AMQP_TEST_TLS")); }
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    return Test::done_testing();
+}

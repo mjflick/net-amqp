@@ -1,0 +1,206 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::AMQP::Client::Wire - how AMQP 0-9-1 writes values
+
+=head1 SYNOPSIS
+
+    use Net::AMQP::Client::Wire;
+    my str $b = Net::AMQP::Client::Wire::table({ "x-max-length" => 10, "x-dead-letter-exchange" => "dead" });
+    my $t = Net::AMQP::Client::Wire::read_table(Net::AMQP::Client::Wire::reader($b));
+    say($t->{"x-max-length"});     # 10
+
+=head1 DESCRIPTION
+
+For L<Net::AMQP::Client>. In tables an int is sent as a whole number, a num as a double, a text as a text, a hash and an array as such, undef as nothing,
+and C<Net::AMQP::Client::boolean(X)>, C<Net::AMQP::Client::timestamp(X)> as what they say. Reading gives 1 and 0 for booleans and numbers for times.
+What is damaged is thrown.
+
+=head1 SEE ALSO
+
+L<Net::AMQP::Client>
+
+=cut
+
+package Net::AMQP::Client::Wire;
+
+private func bad(str $why) void { throw "Net::AMQP::Client: " . $why; }
+
+func short_text(scalar $v, str $what = "a name") str {
+    my str $s = "" . ($v // "");
+    my int $n = core::byte_length($s);
+    if ($n > 255) { bad($what . " has " . $n . " bytes, 255 are allowed"); }
+    return core::pack("C", $n) . core::pack("a*", $s);
+}
+
+func long_text(str $s) str { return core::pack("N", core::byte_length($s)) . core::pack("a*", $s); }
+
+private func field(scalar $v, int $depth) str {
+    if ($depth > 32) { bad("a table is nested too deeply"); }
+    if (!defined($v)) { return "V"; }
+    my str $r = ref($v);
+    if ($r eq "Net::AMQP::Client::Typed") {
+        if ($v->{"type"} eq "t") { return "t" . core::pack("C", $v->{"value"}); }
+        return "T" . core::pack("q>", $v->{"value"});
+    }
+    if ($r eq "HASH") { return "F" . fields($v, $depth + 1); }
+    if ($r eq "ARRAY") {
+        my str $b = "";
+        foreach my $x (@{$v}) { $b .= field($x, $depth + 1); }
+        return "A" . long_text($b);
+    }
+    if ($r ne "") { bad("a " . $r . " cannot be sent in a table"); }
+    my str $t = typeof($v);
+    if ($t eq "int") { return $v >= -2147483648 && $v <= 2147483647 ? "I" . core::pack("l>", $v) : "l" . core::pack("q>", $v); }
+    if ($t eq "num") { return "d" . core::pack("d>", $v); }
+    return "S" . long_text("" . $v);
+}
+
+private func fields(scalar $h, int $depth) str {
+    my str $b = "";
+    foreach my str $k (keys(%{$h})) { $b .= short_text($k, "the name of a field") . field($h->{$k}, $depth); }
+    return long_text($b);
+}
+
+func table(scalar $h) str {
+    if (defined($h) && ref($h) ne "HASH") { bad("arguments and headers must be a reference to a hash"); }
+    return fields($h // {}, 0);
+}
+
+func bits(scalar ...@b) str {
+    my int $v = 0;
+    for (my int $i = 0; $i < scalar(@b); $i++) { if ($b[$i]) { $v = $v | (1 << $i); } }
+    return core::byte($v);
+}
+
+# ---- reading ----
+
+func reader(str $b) scalar { return { d => $b, p => 0, e => core::byte_length($b) }; }
+
+private func take(scalar $r, int $n) int {
+    my int $p = $r->{"p"};
+    if ($n > $r->{"e"} - $p) { bad("a damaged message from the server"); }
+    $r->{"p"} = $p + $n;
+    return $p;
+}
+
+func read_byte(scalar $r) int { return core::get_byte($r->{"d"}, take($r, 1)); }
+
+func read_number(scalar $r, int $bytes) int {
+    my int $p = take($r, $bytes);
+    my int $v = 0;
+    for (my int $i = 0; $i < $bytes; $i++) { $v = ($v << 8) | core::get_byte($r->{"d"}, $p + $i); }
+    return $v;
+}
+
+private func part(scalar $r, int $n) str {
+    my int $p = take($r, $n);
+    return core::byte_substr($r->{"d"}, $p, $n);
+}
+
+func read_short_text(scalar $r) str { return part($r, read_byte($r)); }
+func read_long_text(scalar $r) str { return part($r, read_number($r, 4)); }
+
+private func signed(scalar $r, int $n) int {
+    my int $v = read_number($r, $n);
+    return $n < 8 && $v >= (1 << ($n * 8 - 1)) ? $v - (1 << ($n * 8)) : $v;
+}
+
+private func read_field(scalar $r, int $depth) scalar {
+    if ($depth > 32) { bad("a table from the server is nested too deeply"); }
+    my str $t = part($r, 1);
+    if ($t eq "S" || $t eq "x") { return read_long_text($r); }
+    if ($t eq "I") { return signed($r, 4); }
+    if ($t eq "l" || $t eq "L" || $t eq "T") { return signed($r, 8); }
+    if ($t eq "t") { return read_byte($r) ? 1 : 0; }
+    if ($t eq "b") { return signed($r, 1); }
+    if ($t eq "B") { return read_byte($r); }
+    if ($t eq "s" || $t eq "U") { return signed($r, 2); }
+    if ($t eq "u") { return read_number($r, 2); }
+    if ($t eq "i") { return read_number($r, 4); }
+    if ($t eq "V") { return undef; }
+    if ($t eq "F") { return read_fields($r, $depth + 1); }
+    if ($t eq "f" || $t eq "d") { my array @v = core::unpack($t . ">", part($r, $t eq "f" ? 4 : 8)); return $v[0]; }
+    if ($t eq "D") {
+        my int $scale = read_byte($r);
+        my int $v = signed($r, 4);
+        return $v / 10 ** $scale;
+    }
+    if ($t eq "A") {
+        my $in = reader(read_long_text($r));
+        my array @l = ();
+        while ($in->{"p"} < $in->{"e"}) { push(@l, read_field($in, $depth + 1)); }
+        return \@l;
+    }
+    bad("a value of an unknown type from the server");
+    return undef;
+}
+
+private func read_fields(scalar $r, int $depth) scalar {
+    my $in = reader(read_long_text($r));
+    my hash %h = ();
+    while ($in->{"p"} < $in->{"e"}) {
+        my str $k = read_short_text($in);
+        $h{$k} = read_field($in, $depth);
+    }
+    return \%h;
+}
+
+func read_table(scalar $r) scalar { return read_fields($r, 0); }
+
+# ---- the properties of a message, in the order of their bits ----
+
+func property_names() array {
+    return ("content_type", "content_encoding", "headers", "delivery_mode", "priority", "correlation_id", "reply_to", "expiration", "message_id", "timestamp", "type", "user_id", "app_id", "cluster_id");
+}
+
+func properties(scalar $p) str {
+    my int $flags = 0;
+    my str $b = "";
+    my int $bit = 15;
+    foreach my str $n (property_names()) {
+        if (defined($p->{$n})) {
+            my $v = $p->{$n};
+            $flags = $flags | (1 << $bit);
+            if ($n eq "headers") { $b .= table($v); }
+            elsif ($n eq "delivery_mode" || $n eq "priority" || $n eq "timestamp") {
+                if ("" . $v !~ /^\d{1,18}$/ || ($n eq "priority" && $v > 255) || ($n eq "delivery_mode" && $v != 1 && $v != 2)) { bad($n . " cannot be '" . $v . "'"); }
+                $b .= $n eq "timestamp" ? core::pack("q>", int($v)) : core::pack("C", int($v));
+            } else {
+                if ($n eq "expiration" && "" . $v !~ /^\d+$/) { bad("expiration must be a number of milliseconds, not '" . $v . "'"); }
+                $b .= short_text($v, $n);
+            }
+        }
+        $bit--;
+    }
+    return core::pack("n", $flags) . $b;
+}
+
+func read_properties(scalar $r) scalar {
+    my int $flags = read_number($r, 2);
+    my hash %p = ();
+    my int $bit = 15;
+    foreach my str $n (property_names()) {
+        if ($flags & (1 << $bit)) {
+            $p{$n} = $n eq "headers" ? read_table($r) : ($n eq "delivery_mode" || $n eq "priority" ? read_byte($r) : ($n eq "timestamp" ? read_number($r, 8) : read_short_text($r)));
+        }
+        $bit--;
+    }
+    return \%p;
+}

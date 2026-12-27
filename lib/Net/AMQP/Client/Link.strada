@@ -1,0 +1,284 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::AMQP::Client::Link - the connection below Net::AMQP::Client
+
+=head1 SYNOPSIS
+
+    use Net::AMQP::Client;
+    my $c = Net::AMQP::Client->new(host => "localhost");      # makes the link
+
+=head1 DESCRIPTION
+
+For L<Net::AMQP::Client> and its channels; there is nothing here to call from a program. It reads and writes frames, keeps the heartbeat, and puts together what
+comes in for each channel.
+
+=head1 SEE ALSO
+
+L<Net::AMQP::Client>
+
+=cut
+
+package Net::AMQP::Client::Link;
+
+use Net::AMQP::Client::Wire;
+
+private func oops(str $why) void { throw "Net::AMQP::Client: " . $why; }
+
+func new(str $class, scalar $sock, hash %o) scalar {
+    my hash %s = ("sock" => $sock, "buf" => "", "pos" => 0, "open" => 1, "why" => "", "channels" => {}, "frame_max" => 131072, "channel_max" => 2047,
+        "heartbeat" => 0, "sent" => core::mono_ms(), "got" => core::mono_ms(), "looked" => 0, "timeout" => $o{"timeout"}, "max_message" => $o{"max_message"}, "blocked" => undef, "lost" => undef);
+    return bless(\%s, $class);
+}
+
+func add_channel(scalar $self, int $n) scalar {
+    my hash %c = ("n" => $n, "open" => 1, "why" => "", "code" => 0, "reply" => undef, "part" => undef, "inbox" => [], "first" => 0, "returned" => [], "consumers" => {}, "gone" => "",
+        "confirm" => 0, "seq" => 0, "unconfirmed" => {}, "lowest" => 1, "refused" => 0, "on_return" => undef);
+    $self->{"channels"}->{$n} = \%c;
+    return $self->{"channels"}->{$n};
+}
+
+# The connection is over: everything that comes later says why
+func broken(scalar $self, str $why) void {
+    if ($self->{"open"}) {
+        $self->{"open"} = 0;
+        $self->{"why"} = $why;
+        foreach my $c (values(%{$self->{"channels"}})) { if ($c->{"open"}) { $c->{"open"} = 0; $c->{"why"} = $why; } }
+        $self->{"sock"}->close();
+    }
+    oops($why);
+}
+
+func check(scalar $self, scalar $c = undef) void {
+    if (!$self->{"open"}) { oops("the connection is closed" . ($self->{"why"} ne "" ? ": " . $self->{"why"} : "")); }
+    if (defined($c) && !$c->{"open"}) { oops("the channel is closed" . ($c->{"why"} ne "" ? ": " . $c->{"why"} : "")); }
+}
+
+func write(scalar $self, str $bytes) void {
+    check($self);
+    $self->{"sock"}->timeout($self->{"timeout"});
+    if (!defined($self->{"sock"}->send($bytes))) {
+        # the server may have said why before it hung up
+        $self->{"heartbeat"} = 0;
+        try { for (my int $i = 0; $i < 20; $i++) { if (!$self->step(100)) { last; } } }
+        catch ($e) { if ("" . $e =~ /the server closed the connection: /) { throw $e; } }
+        broken($self, "the connection broke while sending");
+    }
+    $self->{"sent"} = core::mono_ms();
+}
+
+func frame(int $type, int $n, str $body) str { return core::pack("CnN", $type, $n, core::byte_length($body)) . $body . core::byte(206); }
+
+func method(int $n, int $class, int $method, str $args) str { return frame(1, $n, core::pack("nn", $class, $method) . $args); }
+
+# ---- reading ----
+
+# one more piece from the socket within MS; 0 if nothing came
+private func fill(scalar $self, int $ms) int {
+    my $s = $self->{"sock"};
+    $s->timeout($ms < 1 ? 0.0005 : $ms / 1000);     # 0 would be: without end
+    my $x = $s->read_some(262144);
+    if (!defined($x)) { return 0; }
+    if (core::byte_length($x) == 0) { broken($self, "the server hung up"); }
+    $self->{"got"} = core::mono_ms();
+    if ($self->{"pos"} > 0) {
+        $self->{"buf"} = core::byte_substr($self->{"buf"}, $self->{"pos"}, core::byte_length($self->{"buf"}) - $self->{"pos"});
+        $self->{"pos"} = 0;
+    }
+    $self->{"buf"} .= $x;
+    return 1;
+}
+
+# the size of the frame at the front of the buffer with its frame, or 0 if it is not all there
+private func whole_frame(scalar $self) int {
+    my int $have = core::byte_length($self->{"buf"}) - $self->{"pos"};
+    if ($have < 7) { return 0; }
+    my int $p = $self->{"pos"};
+    if (core::get_byte($self->{"buf"}, $p) == 65) { broken($self, "the server does not speak AMQP 0-9-1"); }
+    my int $n = 0;
+    for (my int $i = 3; $i < 7; $i++) { $n = $n * 256 + core::get_byte($self->{"buf"}, $p + $i); }
+    if ($n + 8 > $self->{"frame_max"} && $n + 8 > 131072) { broken($self, "a frame of " . $n . " bytes from the server"); }
+    return $have >= $n + 8 ? $n + 8 : 0;
+}
+
+func keep_alive(scalar $self) void {
+    my int $h = $self->{"heartbeat"} * 1000;
+    if ($h && core::mono_ms() - $self->{"sent"} >= int($h / 2)) { $self->write(frame(8, 0, "")); }
+}
+
+# Handles one frame if there is one within MS. 1 if there was one
+func step(scalar $self, int $ms) int {
+    check($self);
+    my int $until = core::mono_ms() + $ms;
+    my int $size = whole_frame($self);
+    my int $first = 1;
+    while (!$size) {
+        my int $left = $until - core::mono_ms();
+        if ($left <= 0 && !$first) { return 0; }
+        $first = 0;
+        my int $h = $self->{"heartbeat"} * 1000;
+        if ($h) {
+            keep_alive($self);
+            my int $next = $self->{"sent"} + int($h / 2) - core::mono_ms();
+            if ($next < $left) { $left = $next; }
+        }
+        if (!fill($self, $left) && $h && core::mono_ms() - $self->{"got"} > 2 * $h) { broken($self, "the server has been silent for " . int((core::mono_ms() - $self->{"got"}) / 1000) . " seconds"); }
+        $size = whole_frame($self);
+    }
+    my int $p = $self->{"pos"};
+    my int $type = core::get_byte($self->{"buf"}, $p);
+    my int $n = core::get_byte($self->{"buf"}, $p + 1) * 256 + core::get_byte($self->{"buf"}, $p + 2);
+    if (core::get_byte($self->{"buf"}, $p + $size - 1) != 206) { broken($self, "a damaged frame from the server"); }
+    my str $body = core::byte_substr($self->{"buf"}, $p + 7, $size - 8);
+    $self->{"pos"} = $p + $size;
+    if ($type == 8) { return 1; }
+    try { handle($self, $type, $n, $body); }
+    catch ($e) { if ($self->{"open"} && "" . $e =~ /damaged message|from the server/) { my str $w = "" . $e; $w =~ s/^Net::AMQP::Client: //; broken($self, $w); } throw $e; }
+    return 1;
+}
+
+private func close_text(scalar $r) str {
+    my int $code = Net::AMQP::Client::Wire::read_number($r, 2);
+    return $code . " " . Net::AMQP::Client::Wire::read_short_text($r);
+}
+
+private func handle(scalar $self, int $type, int $n, str $body) void {
+    my $r = Net::AMQP::Client::Wire::reader($body);
+    if ($n == 0) {
+        if ($type != 1) { oops("an unexpected frame from the server"); }
+        my int $id = Net::AMQP::Client::Wire::read_number($r, 4);
+        if ($id == 655410) {
+            my str $why = close_text($r);
+            try { $self->{"sock"}->timeout(1); $self->{"sock"}->send(method(0, 10, 51, "")); } catch ($e) { }
+            broken($self, "the server closed the connection: " . $why);
+        }
+        if ($id == 655420) { $self->{"blocked"} = Net::AMQP::Client::Wire::read_short_text($r); return; }
+        if ($id == 655421) { $self->{"blocked"} = undef; return; }
+        $self->{"reply"} = [$id, $r];
+        return;
+    }
+    my $c = $self->{"channels"}->{$n};
+    if (!defined($c)) { return; }
+    if ($type == 2) {
+        my $m = $c->{"part"};
+        if (!defined($m) || exists($m->{"size"})) { oops("an unexpected header from the server"); }
+        Net::AMQP::Client::Wire::read_number($r, 4);
+        $m->{"size"} = Net::AMQP::Client::Wire::read_number($r, 8);
+        if ($m->{"size"} < 0 || $m->{"size"} > $self->{"max_message"}) { broken($self, "a message of " . $m->{"size"} . " bytes, max_message is " . $self->{"max_message"}); }
+        $m->{"props"} = Net::AMQP::Client::Wire::read_properties($r);
+        $m->{"body"} = "";
+        if ($m->{"size"} == 0) { complete($c, $m); }
+        return;
+    }
+    if ($type == 3) {
+        my $m = $c->{"part"};
+        if (!defined($m) || !exists($m->{"size"})) { oops("an unexpected part of a message from the server"); }
+        $m->{"body"} .= $body;
+        my int $have = core::byte_length($m->{"body"});
+        if ($have > $m->{"size"}) { oops("a message from the server that is longer than it says"); }
+        if ($have == $m->{"size"}) { complete($c, $m); }
+        return;
+    }
+    if ($type != 1) { oops("an unexpected frame from the server"); }
+    my int $id = Net::AMQP::Client::Wire::read_number($r, 4);
+    my int $class = $id >> 16;
+    my int $method = $id & 65535;
+    if ($class == 60 && ($method == 50 || $method == 60 || $method == 71)) {
+        my hash %m = ("kind" => $method);
+        if ($method == 50) {
+            $m{"code"} = Net::AMQP::Client::Wire::read_number($r, 2);
+            $m{"text"} = Net::AMQP::Client::Wire::read_short_text($r);
+        } else {
+            if ($method == 60) { $m{"consumer"} = Net::AMQP::Client::Wire::read_short_text($r); }
+            $m{"tag"} = Net::AMQP::Client::Wire::read_number($r, 8);
+            $m{"redelivered"} = Net::AMQP::Client::Wire::read_byte($r) & 1;
+        }
+        $m{"exchange"} = Net::AMQP::Client::Wire::read_short_text($r);
+        $m{"key"} = Net::AMQP::Client::Wire::read_short_text($r);
+        if ($method == 71) { $m{"left"} = Net::AMQP::Client::Wire::read_number($r, 4); }
+        $c->{"part"} = \%m;
+        return;
+    }
+    if ($class == 60 && ($method == 80 || $method == 120)) {
+        confirmed($c, Net::AMQP::Client::Wire::read_number($r, 8), Net::AMQP::Client::Wire::read_byte($r) & 1, $method == 120 ? 1 : 0);
+        return;
+    }
+    if ($class == 60 && $method == 30) {
+        my str $tag = Net::AMQP::Client::Wire::read_short_text($r);
+        if (exists($c->{"consumers"}->{$tag})) { $c->{"consumers"}->{$tag}->{"ended"} = 1; }
+        $c->{"gone"} = $tag;
+        return;
+    }
+    if ($class == 20 && $method == 40) {
+        my str $why = close_text($r);
+        $c->{"open"} = 0;
+        $c->{"why"} = $why;
+        $c->{"code"} = int(substr($why, 0, 3));
+        if (scalar(grep { defined($_->{"code"}); } values(%{$c->{"consumers"}}))) { $self->{"lost"} = $why; }
+        delete($self->{"channels"}->{$n});
+        $self->write(method($n, 20, 41, ""));
+        return;
+    }
+    if ($class == 20 && $method == 20) {
+        # the server asks for a pause or ends it
+        my int $on = Net::AMQP::Client::Wire::read_byte($r) & 1;
+        $c->{"paused"} = 1 - $on;
+        $self->write(method($n, 20, 21, core::byte($on)));
+        return;
+    }
+    $c->{"reply"} = [$id, $r];
+}
+
+private func complete(scalar $c, scalar $m) void {
+    $c->{"part"} = undef;
+    if ($m->{"kind"} == 50) { push(@{$c->{"returned"}}, $m); }
+    elsif ($m->{"kind"} == 71) { $c->{"reply"} = [3932231, $m]; }
+    else { push(@{$c->{"inbox"}}, $m); }
+}
+
+private func confirmed(scalar $c, int $tag, int $multiple, int $refused) void {
+    my $u = $c->{"unconfirmed"};
+    my int $i = $multiple ? $c->{"lowest"} : $tag;
+    if ($tag > $c->{"seq"}) { oops("a damaged message from the server"); }
+    while ($i <= $tag) {
+        if (exists($u->{$i})) { delete($u->{$i}); if ($refused) { $c->{"refused"}++; } }
+        $i++;
+    }
+    if ($multiple && $tag >= $c->{"lowest"}) { $c->{"lowest"} = $tag + 1; }
+}
+
+# Sends a method and waits for one of the answers; [id, reader]. C undef: channel 0
+func call(scalar $self, scalar $c, str $bytes, array @answers) scalar {
+    check($self, $c);
+    my $h = $c // $self;
+    $h->{"reply"} = undef;
+    if ($bytes ne "") { $self->write($bytes); }
+    my int $until = core::mono_ms() + int($self->{"timeout"} * 1000);
+    while (!defined($h->{"reply"})) {
+        my int $left = $until - core::mono_ms();
+        if ($left <= 0) { broken($self, "no answer from the server within " . $self->{"timeout"} . " seconds"); }
+        $self->step($left);
+        if (!$h->{"open"}) { check($self, $c); }
+    }
+    my $r = $h->{"reply"};
+    $h->{"reply"} = undef;
+    foreach my int $a (@answers) { if ($a == $r->[0]) { return $r; } }
+    broken($self, "an unexpected answer from the server (" . ($r->[0] >> 16) . "." . ($r->[0] & 65535) . ")");
+    return undef;
+}

@@ -1,0 +1,441 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::AMQP::Client::Channel - exchanges, queues and messages of RabbitMQ
+
+=head1 SYNOPSIS
+
+    use Net::AMQP::Client;
+
+    my $amqp = Net::AMQP::Client->new(host => "localhost");
+    my $ch = $amqp->channel();
+    $ch->queue_declare("jobs", durable => 1);
+
+    # publish and be sure
+    $ch->publish_confirmed("", "jobs", "resize 17", persistent => 1);
+
+    # take one after the other
+    $ch->qos(1);
+    $ch->consume("jobs");
+    while (defined(my $m = $ch->next(0.5))) { say($m->body()); $m->ack(); }
+    $amqp->close();
+
+=head1 DESCRIPTION
+
+A channel comes from C<channel()> of L<Net::AMQP::Client>. When the server does not like something (a queue that does not exist, one that exists with other
+settings), it closes the channel: the method throws the server's text, C<is_open()> is 0, and further work needs a new channel.
+
+A name is at most 255 bytes. An option that is not listed is thrown.
+
+=head2 Exchanges and queues
+
+=over 4
+
+=item exchange_declare(NAME, TYPE, %o)
+
+TYPE is C<direct>, C<fanout>, C<topic>, C<headers> or one from a plugin. C<durable>, C<auto_delete>, C<internal>, C<arguments> (a hash reference),
+C<passive> (only look whether it is there).
+
+=item exchange_delete(NAME, %o)
+
+C<if_unused>.
+
+=item exchange_bind(TO, FROM, KEY, ARGUMENTS), exchange_unbind(...)
+
+=item queue_declare(NAME, %o)
+
+C<durable>, C<exclusive>, C<auto_delete>, C<arguments>, C<passive>. With the name "" the server makes one up. The result is a hash reference: C<queue>, C<messages>, C<consumers>.
+
+    $ch->queue_declare("jobs", durable => 1, arguments => { "x-dead-letter-exchange" => "dead", "x-message-ttl" => 60000 });
+
+In arguments 60000 is a number and "60000" a text, and the server wants the right one.
+
+=item queue_bind(QUEUE, EXCHANGE, KEY, ARGUMENTS), queue_unbind(...)
+
+=item queue_purge(QUEUE), queue_delete(QUEUE, %o)
+
+The number of messages that are gone. C<if_unused>, C<if_empty>.
+
+=back
+
+=head2 Publishing
+
+=over 4
+
+=item publish(EXCHANGE, KEY, BODY, %o)
+
+The exchange "" brings the message to the queue whose name is KEY. Options: C<mandatory>: it comes back if no queue takes it, see returned();
+C<persistent>: it is written to disk (the same as C<delivery_mode =E<gt> 2>); and the properties C<content_type>, C<content_encoding>, C<headers>, C<priority>, C<correlation_id>,
+C<reply_to>, C<expiration> (milliseconds), C<message_id>, C<timestamp> (seconds), C<type>, C<user_id>, C<app_id>.
+
+This does not wait for the server, so nobody knows yet whether the message arrived. The result is its number for confirms, 0 without them.
+
+=item publish_confirmed(EXCHANGE, KEY, BODY, %o)
+
+The same, and waits until the server has it: throws if no queue takes it or the server refuses it. It is slow for many messages, use the next two for those.
+
+=item confirm_select()
+
+From now on the server confirms what is published on this channel.
+
+=item wait_for_confirms(SECONDS)
+
+Waits until everything so far is confirmed. Throws if the server refused something or the time is over (that of the connection if not given).
+
+=item unconfirmed()
+
+How many messages are still open.
+
+=item returned()
+
+The messages that came back since the last call, as a list of L<Net::AMQP::Client::Message>.
+
+=item tx_select(), tx_commit(), tx_rollback()
+
+Transactions; not together with confirms.
+
+=back
+
+=head2 Receiving
+
+=over 4
+
+=item get(QUEUE, %o)
+
+One message, or undef if the queue is empty. C<no_ack>: the server forgets it at once.
+
+=item qos(N)
+
+The server sends at most N messages before they are answered, for each consumer that starts after this. Without it, it sends all there are.
+
+=item consume(QUEUE, %o)
+
+Asks for all messages of a queue, and gives the tag of this consumer. C<on_message>: a function that gets each message, see run() and wait() of L<Net::AMQP::Client>; without it use next().
+C<no_ack>, C<exclusive>, C<tag>, C<arguments>.
+
+=item next(SECONDS)
+
+The next message for consumers without C<on_message>, or undef after so many seconds; without a number it waits as long as it takes. Throws when the server has ended the consumer,
+for example because the queue was deleted.
+
+=item cancel(TAG)
+
+No more messages. What has come and was not given out yet goes back to the queue.
+
+=item ack(TAG, MULTIPLE), nack(TAG, REQUEUE, MULTIPLE)
+
+By number; the methods of the message are easier. MULTIPLE: all up to this one.
+
+=item recover()
+
+The server sends everything that was not answered again.
+
+=back
+
+=over 4
+
+=item is_open(), close_code(), close()
+
+The code is the server's number (404, 406 ..) if it closed the channel, else 0.
+
+=back
+
+=head1 SEE ALSO
+
+L<Net::AMQP::Client>, L<Net::AMQP::Client::Message>
+
+=cut
+
+package Net::AMQP::Client::Channel;
+
+use Net::AMQP::Client::Wire;
+use Net::AMQP::Client::Link;
+use Net::AMQP::Client::Message;
+
+private func fault(str $why) void { throw "Net::AMQP::Client: " . $why; }
+
+private func check_options(str $what, scalar $o, array @known) void {
+    my hash %ok = map { $_ => 1; } @known;
+    foreach my str $k (keys(%{$o})) { if (!exists($ok{$k})) { fault($what . " has no option '" . $k . "'"); } }
+}
+
+func new(str $class, scalar $link, scalar $state) scalar {
+    my hash %s = ("link" => $link, "c" => $state);
+    return bless(\%s, $class);
+}
+
+# a method that has an answer: the reader of the answer
+private func ask(scalar $self, int $class, int $method, str $args, array @answers) scalar {
+    my $c = $self->{"c"};
+    my array @a = map { $class * 65536 + $_; } @answers;
+    return $self->{"link"}->call($c, Net::AMQP::Client::Link::method($c->{"n"}, $class, $method, $args), @a)->[1];
+}
+
+private func text(scalar $v, str $what = "a name") str { return Net::AMQP::Client::Wire::short_text($v, $what); }
+
+func is_open(scalar $self) int { return $self->{"c"}->{"open"}; }
+func close_code(scalar $self) int { return $self->{"c"}->{"code"}; }
+
+func close(scalar $self) void {
+    my $c = $self->{"c"};
+    if (!$c->{"open"}) { return; }
+    ask($self, 20, 40, core::pack("n", 200) . text("") . core::pack("nn", 0, 0), 41);
+    $c->{"open"} = 0;
+    $c->{"why"} = "";
+    delete($self->{"link"}->{"channels"}->{$c->{"n"}});
+}
+
+# ---- exchanges and queues ----
+
+func exchange_declare(scalar $self, str $name, str $type, hash %o) void {
+    check_options("exchange_declare", \%o, "durable", "auto_delete", "internal", "arguments", "passive");
+    ask($self, 40, 10, core::pack("n", 0) . text($name) . text($type) . Net::AMQP::Client::Wire::bits($o{"passive"}, $o{"durable"}, $o{"auto_delete"}, $o{"internal"}, 0) . Net::AMQP::Client::Wire::table($o{"arguments"}), 11);
+}
+
+func exchange_delete(scalar $self, str $name, hash %o) void {
+    check_options("exchange_delete", \%o, "if_unused");
+    ask($self, 40, 20, core::pack("n", 0) . text($name) . Net::AMQP::Client::Wire::bits($o{"if_unused"}, 0), 21);
+}
+
+func exchange_bind(scalar $self, str $to, str $from, str $key = "", scalar $arguments = undef) void {
+    ask($self, 40, 30, core::pack("n", 0) . text($to) . text($from) . text($key) . core::byte(0) . Net::AMQP::Client::Wire::table($arguments), 31);
+}
+
+func exchange_unbind(scalar $self, str $to, str $from, str $key = "", scalar $arguments = undef) void {
+    ask($self, 40, 40, core::pack("n", 0) . text($to) . text($from) . text($key) . core::byte(0) . Net::AMQP::Client::Wire::table($arguments), 51);
+}
+
+func queue_declare(scalar $self, str $name, hash %o) scalar {
+    check_options("queue_declare", \%o, "durable", "exclusive", "auto_delete", "arguments", "passive");
+    my $r = ask($self, 50, 10, core::pack("n", 0) . text($name) . Net::AMQP::Client::Wire::bits($o{"passive"}, $o{"durable"}, $o{"exclusive"}, $o{"auto_delete"}, 0) . Net::AMQP::Client::Wire::table($o{"arguments"}), 11);
+    my str $q = Net::AMQP::Client::Wire::read_short_text($r);
+    my int $m = Net::AMQP::Client::Wire::read_number($r, 4);
+    return { queue => $q, messages => $m, consumers => Net::AMQP::Client::Wire::read_number($r, 4) };
+}
+
+func queue_bind(scalar $self, str $queue, str $exchange, str $key = "", scalar $arguments = undef) void {
+    ask($self, 50, 20, core::pack("n", 0) . text($queue) . text($exchange) . text($key) . core::byte(0) . Net::AMQP::Client::Wire::table($arguments), 21);
+}
+
+func queue_unbind(scalar $self, str $queue, str $exchange, str $key = "", scalar $arguments = undef) void {
+    ask($self, 50, 50, core::pack("n", 0) . text($queue) . text($exchange) . text($key) . Net::AMQP::Client::Wire::table($arguments), 51);
+}
+
+func queue_purge(scalar $self, str $queue) int { return Net::AMQP::Client::Wire::read_number(ask($self, 50, 30, core::pack("n", 0) . text($queue) . core::byte(0), 31), 4); }
+
+func queue_delete(scalar $self, str $queue, hash %o) int {
+    check_options("queue_delete", \%o, "if_unused", "if_empty");
+    return Net::AMQP::Client::Wire::read_number(ask($self, 50, 40, core::pack("n", 0) . text($queue) . Net::AMQP::Client::Wire::bits($o{"if_unused"}, $o{"if_empty"}, 0), 41), 4);
+}
+
+# ---- publishing ----
+
+func confirm_select(scalar $self) void {
+    if ($self->{"c"}->{"confirm"}) { return; }
+    ask($self, 85, 10, core::byte(0), 11);
+    $self->{"c"}->{"confirm"} = 1;
+}
+
+func publish(scalar $self, str $exchange, str $key, scalar $body, hash %o) int {
+    my $c = $self->{"c"};
+    my $l = $self->{"link"};
+    $l->check($c);
+    if (!defined($body) || ref($body)) { fault("publish: the body must be a text or bytes"); }
+    my int $mandatory = $o{"mandatory"} ? 1 : 0;
+    delete($o{"mandatory"});
+    if (exists($o{"persistent"})) {
+        if (exists($o{"delivery_mode"})) { fault("publish: give persistent or delivery_mode, not both"); }
+        $o{"delivery_mode"} = $o{"persistent"} ? 2 : 1;
+        delete($o{"persistent"});
+    }
+    check_options("publish", \%o, Net::AMQP::Client::Wire::property_names());
+    my str $b = core::pack("a*", "" . $body);
+    my int $size = core::byte_length($b);
+    my str $props = Net::AMQP::Client::Wire::properties(\%o);
+    if (core::byte_length($props) + 20 > $l->{"frame_max"}) { fault("publish: the headers are too large for one frame (" . $l->{"frame_max"} . " bytes)"); }
+    # see now and then what the server has to say
+    my int $now = core::mono_ms();
+    if ($now - $l->{"looked"} > 50 || defined($l->{"blocked"}) || $c->{"paused"}) {
+        while ($l->step(0)) { }
+        my int $until = $now + int($l->{"timeout"} * 1000);
+        while (defined($l->{"blocked"}) || $c->{"paused"}) {
+            my int $left = $until - core::mono_ms();
+            if ($left <= 0) { fault("publish: the server takes no messages now" . (defined($l->{"blocked"}) ? ": " . $l->{"blocked"} : "")); }
+            $l->step($left);
+        }
+        $l->{"looked"} = core::mono_ms();
+        $l->check($c);
+    }
+    my int $n = $c->{"n"};
+    my str $w = Net::AMQP::Client::Link::method($n, 60, 40, core::pack("n", 0) . text($exchange) . text($key) . Net::AMQP::Client::Wire::bits($mandatory, 0)) . Net::AMQP::Client::Link::frame(2, $n, core::pack("nnq>", 60, 0, $size) . $props);
+    if ($c->{"confirm"}) {
+        $c->{"seq"}++;
+        $c->{"unconfirmed"}->{$c->{"seq"}} = 1;
+    }
+    my int $step = $l->{"frame_max"} - 8;
+    for (my int $at = 0; $at < $size; $at += $step) {
+        $w .= Net::AMQP::Client::Link::frame(3, $n, core::byte_substr($b, $at, $size - $at < $step ? $size - $at : $step));
+        if (core::byte_length($w) > 1000000) { $l->write($w); $w = ""; }
+    }
+    if ($w ne "") { $l->write($w); }
+    return $c->{"confirm"} ? $c->{"seq"} : 0;
+}
+
+func unconfirmed(scalar $self) int { return scalar(keys(%{$self->{"c"}->{"unconfirmed"}})); }
+
+func wait_for_confirms(scalar $self, scalar $seconds = undef) void {
+    my $c = $self->{"c"};
+    my $l = $self->{"link"};
+    if (!$c->{"confirm"}) { fault("wait_for_confirms needs confirm_select first"); }
+    my num $s = $seconds // $l->{"timeout"};
+    my int $until = core::mono_ms() + int($s * 1000);
+    while (scalar(keys(%{$c->{"unconfirmed"}}))) {
+        $l->check($c);
+        my int $left = $until - core::mono_ms();
+        if ($left <= 0) { fault($self->unconfirmed() . " messages were not confirmed within " . $s . " seconds"); }
+        $l->step($left);
+    }
+    if ($c->{"refused"}) {
+        my int $n = $c->{"refused"};
+        $c->{"refused"} = 0;
+        fault("the server refused " . $n . ($n == 1 ? " message" : " messages"));
+    }
+}
+
+func returned(scalar $self) array {
+    my $c = $self->{"c"};
+    my array @l = map { Net::AMQP::Client::Message->new($_, $self); } @{$c->{"returned"}};
+    $c->{"returned"} = [];
+    return @l;
+}
+
+func publish_confirmed(scalar $self, str $exchange, str $key, scalar $body, hash %o) void {
+    $self->confirm_select();
+    my $c = $self->{"c"};
+    my int $before = scalar(@{$c->{"returned"}});
+    $o{"mandatory"} = 1;
+    $self->publish($exchange, $key, $body, %o);
+    $self->wait_for_confirms();
+    if (scalar(@{$c->{"returned"}}) > $before) {
+        my $m = pop(@{$c->{"returned"}});
+        fault("no queue took the message for '" . $m->{"key"} . "': " . $m->{"code"} . " " . $m->{"text"});
+    }
+}
+
+func tx_select(scalar $self) void { ask($self, 90, 10, "", 11); }
+func tx_commit(scalar $self) void { ask($self, 90, 20, "", 21); }
+func tx_rollback(scalar $self) void { ask($self, 90, 30, "", 31); }
+
+# ---- receiving ----
+
+private func check_count(scalar $v, str $what) int {
+    if (!defined($v) || "" . $v !~ /^\d{1,5}$/ || $v > 65535) { fault($what . " must be a whole number from 0 to 65535"); }
+    return int($v);
+}
+
+func qos(scalar $self, scalar $count) void { ask($self, 60, 10, core::pack("Nn", 0, check_count($count, "qos")) . core::byte(0), 11); }
+
+func get(scalar $self, str $queue, hash %o) scalar {
+    check_options("get", \%o, "no_ack");
+    my $m = ask($self, 60, 70, core::pack("n", 0) . text($queue) . Net::AMQP::Client::Wire::bits($o{"no_ack"}), 71, 72);
+    if (!exists($m->{"kind"})) { return undef; }
+    $m->{"no_ack"} = $o{"no_ack"} ? 1 : 0;
+    return Net::AMQP::Client::Message->new($m, $self);
+}
+
+func consume(scalar $self, str $queue, hash %o) str {
+    check_options("consume", \%o, "on_message", "no_ack", "exclusive", "tag", "arguments");
+    my $f = $o{"on_message"};
+    if (defined($f) && ref($f) ne "CODE") { fault("consume: on_message must be a function"); }
+    my $c = $self->{"c"};
+    if (defined($o{"tag"}) && exists($c->{"consumers"}->{$o{"tag"}}) && !$c->{"consumers"}->{$o{"tag"}}->{"ended"}) { fault("consume: there is a consumer '" . $o{"tag"} . "' already"); }
+    my $r = ask($self, 60, 20, core::pack("n", 0) . text($queue) . text($o{"tag"}) . Net::AMQP::Client::Wire::bits(0, $o{"no_ack"}, $o{"exclusive"}, 0) . Net::AMQP::Client::Wire::table($o{"arguments"}), 21);
+    my str $tag = Net::AMQP::Client::Wire::read_short_text($r);
+    $c->{"consumers"}->{$tag} = { code => $f, no_ack => $o{"no_ack"} ? 1 : 0 };
+    $c->{"gone"} = "";
+    return $tag;
+}
+
+func cancel(scalar $self, str $tag) void {
+    my $c = $self->{"c"};
+    my $who = $c->{"consumers"}->{$tag};
+    if (!defined($who)) { fault("cancel: there is no consumer '" . $tag . "'"); }
+    if (!$who->{"ended"}) { ask($self, 60, 30, text($tag) . core::byte(0), 31); }
+    delete($c->{"consumers"}->{$tag});
+    my array @rest = ();
+    foreach my $m (@{$c->{"inbox"}}) {
+        if ($m->{"consumer"} ne $tag) { push(@rest, $m); }
+        elsif (!$who->{"no_ack"}) { $self->nack($m->{"tag"}, 1); }
+    }
+    $c->{"inbox"} = \@rest;
+}
+
+# The first message that has a function (WITH 1) or has none (WITH 0), as [message, function]; undef if there is none
+func pick(scalar $self, int $with) scalar {
+    my $c = $self->{"c"};
+    my $in = $c->{"inbox"};
+    for (my int $i = 0; $i < scalar(@{$in}); $i++) {
+        my $who = $c->{"consumers"}->{$in->[$i]->{"consumer"}};
+        if ((defined($who->{"code"}) ? 1 : 0) != $with) { next; }
+        my $m = $in->[$i];
+        if ($i) { splice(@{$in}, $i, 1); } else { shift(@{$in}); }
+        $m->{"no_ack"} = $who->{"no_ack"};
+        return [Net::AMQP::Client::Message->new($m, $self), $who->{"code"}];
+    }
+    return undef;
+}
+
+func next(scalar $self, scalar $seconds = undef) scalar {
+    my $c = $self->{"c"};
+    my $l = $self->{"link"};
+    my int $until = defined($seconds) ? core::mono_ms() + int($seconds * 1000) : 0;
+    my int $first = 1;
+    while (1) {
+        my $p = pick($self, 0);
+        if (defined($p)) { $l->keep_alive(); return $p->[0]; }
+        $l->check($c);
+        if (!scalar(grep { !defined($_->{"code"}) && !$_->{"ended"}; } values(%{$c->{"consumers"}}))) {
+            fault($c->{"gone"} ne "" ? "the server ended the consumer '" . $c->{"gone"} . "' (was the queue deleted?)" : "next: there is no consumer without on_message");
+        }
+        my int $left = defined($seconds) ? $until - core::mono_ms() : 60000;
+        if ($left <= 0 && !$first) { return undef; }
+        $first = 0;
+        $l->step($left < 0 ? 0 : $left);
+    }
+    return undef;
+}
+
+private func tag_bytes(scalar $tag, str $what) str {
+    if (!defined($tag) || "" . $tag !~ /^\d{1,18}$/) { fault($what . ": '" . ($tag // "undef") . "' is no delivery tag"); }
+    return core::pack("q>", int($tag));
+}
+
+func ack(scalar $self, scalar $tag, int $multiple = 0) void {
+    my $c = $self->{"c"};
+    $self->{"link"}->check($c);
+    $self->{"link"}->write(Net::AMQP::Client::Link::method($c->{"n"}, 60, 80, tag_bytes($tag, "ack") . Net::AMQP::Client::Wire::bits($multiple)));
+}
+
+func nack(scalar $self, scalar $tag, int $requeue = 0, int $multiple = 0) void {
+    my $c = $self->{"c"};
+    $self->{"link"}->check($c);
+    $self->{"link"}->write(Net::AMQP::Client::Link::method($c->{"n"}, 60, 120, tag_bytes($tag, "nack") . Net::AMQP::Client::Wire::bits($multiple, $requeue)));
+}
+
+func recover(scalar $self) void { ask($self, 60, 110, core::byte(1), 111); }

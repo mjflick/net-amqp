@@ -1,0 +1,137 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Without RabbitMQ: values, wrong arguments, and a server in a child process that misbehaves
+use Net::AMQP::Client;
+use Net::AMQP::Client::Wire;
+use Net::AMQP::Client::Link;
+use IO::Socket::IP;
+use Test;
+
+func h(str $s) str { my array @l = core::unpack("H*", $s); return "" . $l[0]; }
+func u(str $s) str { return core::pack("H*", $s); }
+
+func wire() void {
+    # compared with what pika 1.x sends
+    Test::is(h(Net::AMQP::Client::Wire::table({ "a" => 1, "s" => "xy" })), "00000010" . "01614900000001" . "01735300000002" . "7879");
+    Test::is(h(Net::AMQP::Client::Wire::table({ "l" => [undef, 2.5] })), "00000011016c410000000a566440040000" . "00000000");
+    Test::is(h(Net::AMQP::Client::Wire::table(undef)), "00000000");
+    Test::is(h(Net::AMQP::Client::Wire::properties({ "content_type" => "a", "delivery_mode" => 2, "cluster_id" => "z" })), "90040161" . "02" . "017a");
+    foreach my $x (["b" . "", "ff", -1], ["B", "ff", 255], ["s", "fffe", -2], ["u", "fffe", 65534], ["I", "fffffffe", -2], ["i", "fffffffe", 4294967294], ["l", "fffffffffffffffe", -2], ["f", "3fc00000", 1.5], ["D", "02000000fa", 2.5], ["t", "01", 1], ["T", "0000000000000005", 5], ["x", "0000000161", "a"]) {
+        my str $f = "\x01k" . $x->[0] . u($x->[1]);
+        Test::is(Net::AMQP::Client::Wire::read_table(Net::AMQP::Client::Wire::reader(core::pack("N", core::byte_length($f)) . $f))->{"k"}, $x->[2], "type " . $x->[0]);
+    }
+    foreach my str $b ("", "000000", "00000005", "000000020161", "00000003016b7a", "00000003016b49", "00000008016b53ffffffff61", "00000008016b4100000005" . "56") {
+        Test::throws(func () { Net::AMQP::Client::Wire::read_table(Net::AMQP::Client::Wire::reader(u($b))); }, "damaged|unknown type", "damaged: " . $b);
+    }
+    my str $deep = "";
+    foreach my int $i (1 .. 100) { $deep = "A" . core::pack("N", core::byte_length($deep)) . $deep; }
+    $deep = "\x01k" . $deep;
+    Test::throws(func () { Net::AMQP::Client::Wire::read_table(Net::AMQP::Client::Wire::reader(core::pack("N", core::byte_length($deep)) . $deep)); }, "too deeply");
+    my $loop = {};
+    $loop->{"me"} = $loop;
+    Test::throws(func () { Net::AMQP::Client::Wire::table($loop); }, "too deeply");
+    delete($loop->{"me"});
+    Test::throws(func () { Net::AMQP::Client::Wire::table({ "x" => func () { } }); }, "a CODE cannot be sent");
+    Test::throws(func () { Net::AMQP::Client::Wire::table([1]); }, "reference to a hash");
+    Test::throws(func () { Net::AMQP::Client::Wire::short_text("x" x 256); }, "256 bytes, 255 are allowed");
+    foreach my $p ({ "priority" => 256 }, { "priority" => "x" }, { "delivery_mode" => 3 }, { "expiration" => "1s" }, { "timestamp" => -1 }, { "message_id" => "x" x 300 }, { "headers" => "x" }) {
+        Test::throws(func () { Net::AMQP::Client::Wire::properties($p); }, "^Net::AMQP::Client: ", join("", keys(%{$p})));
+    }
+}
+
+func mistakes() void {
+    my $m = func (str $why, scalar $f) { Test::throws($f, $why); };
+    $m->("no option 'hots'", func () { Net::AMQP::Client->new(hots => "x"); });
+    $m->("port must be", func () { Net::AMQP::Client->new(port => 0); });
+    $m->("heartbeat must be", func () { Net::AMQP::Client->new(heartbeat => -1); });
+    $m->("timeout must be more", func () { Net::AMQP::Client->new(timeout => 0); });
+    $m->("uri or host", func () { Net::AMQP::Client->new(uri => "amqp://h", host => "x"); });
+    $m->("does not look like", func () { Net::AMQP::Client->new(uri => "http://h"); });
+    $m->("does not look like", func () { Net::AMQP::Client->new(uri => "amqp://h/a/b"); });
+    $m->("needs an uri with amqps", func () { Net::AMQP::Client->new(uri => "amqp://h", tls => 1); });
+    $m->("cannot connect to 127.0.0.1 port 1: ", func () { Net::AMQP::Client->new(uri => "amqp://u:p%40@127.0.0.1:1/v"); });
+    $m->("NUL", func () { Net::AMQP::Client->new(user => "a\0b"); });
+    $m->("number of seconds", func () { Net::AMQP::Client::timestamp("now"); });
+}
+
+# ---- a server that says what SCRIPT says ----
+
+func m(int $n, int $class, int $method, str $args) str { return Net::AMQP::Client::Link::method($n, $class, $method, $args); }
+func st(str $s) str { return Net::AMQP::Client::Wire::short_text($s); }
+
+func hello(str $ways = "PLAIN AMQPLAIN") str { return m(0, 10, 10, core::pack("CC", 0, 9) . Net::AMQP::Client::Wire::table({ "product" => "fake" }) . Net::AMQP::Client::Wire::long_text($ways) . Net::AMQP::Client::Wire::long_text("en_US")); }
+
+# sends one piece after each thing that comes in, then waits for the end
+func with_server(scalar $pieces, scalar $work, hash %o) void {
+    my $l = IO::Socket::IP->new(Listen => 5, LocalHost => "127.0.0.1", LocalPort => 0);
+    my int $port = $l->sockport();
+    core::flush(STDOUT);
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        my $s = $l->accept();
+        $s->timeout(5);
+        foreach my str $p (@{$pieces}) { if (!defined($s->read_some(100000))) { last; } if ($p ne "") { $s->send($p); } }
+        if (!$o{"hang_up"}) { $s->read_some(100000); }
+        core::_exit(0);
+    }
+    $l->close();
+    delete($o{"hang_up"});
+    try { $work->(func () { return Net::AMQP::Client->new(host => "127.0.0.1", port => $port, timeout => 1, %o); }); } catch ($e) { Test::fail("stopped by: " . $e); }
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+}
+
+func behaviour() void {
+    my str $tune = m(0, 10, 30, core::pack("nNn", 10, 5000, 60));
+    my str $open = m(0, 10, 41, core::byte(0));
+    my str $chan = m(1, 20, 11, core::pack("N", 0));
+    foreach my $x ([["AMQP\0\0\x09\x01"], "does not speak AMQP"], [["HTTP/1.1 400 Bad Request\r\n\r\n"], "a frame of|damaged"], [[core::random_bytes(8) x 100], "Net::AMQP::Client: "], [[hello("EXTERNAL")], "allows no login with a password"],
+            [[hello(), m(0, 10, 50, core::pack("n", 403) . st("ACCESS_REFUSED - no") . core::pack("nn", 0, 0))], "the server closed the connection: 403 ACCESS_REFUSED - no"], [[hello(), $chan], "no answer from the server within 1"],
+            [[hello(), m(0, 10, 41, "")], "an unexpected answer"], [[""], "no answer from the server within 1"], [[core::byte_substr(hello(), 0, 30)], "no answer"], [[Net::AMQP::Client::Link::frame(1, 0, "abc")], "damaged"], [[Net::AMQP::Client::Link::frame(7, 0, "abc")], "unexpected frame"]) {
+        with_server($x->[0], func ($new) { Test::throws(func () { $new->(); }, $x->[1]); });
+    }
+    my str $deliver = m(1, 60, 60, st("T") . core::pack("q>", 1) . core::byte(0) . st("") . st("k"));
+    my $header = func (int $size) { return Net::AMQP::Client::Link::frame(2, 1, core::pack("nnq>", 60, 0, $size) . core::pack("n", 0)); };
+    my str $ok = m(1, 60, 21, st("T"));
+    my $talk = func (str $stream, str $why) {
+        with_server([hello(), $tune . $open, $chan, $ok . $stream], func ($new) {
+            my $c = $new->();
+            Test::is($c->server()->{"product"}, "fake");
+            my $ch = $c->channel();
+            $ch->consume("q");
+            if ($why eq "") { Test::is($ch->next(2)->body(), "hello"); }
+            else { Test::throws(func () { $ch->next(2); }, $why); Test::ok(!$c->is_open()); }
+        });
+    };
+    $talk->($deliver . $header->(5) . Net::AMQP::Client::Link::frame(3, 1, "hel") . Net::AMQP::Client::Link::frame(8, 0, "") . Net::AMQP::Client::Link::frame(3, 1, "lo"), "");
+    $talk->($deliver . $header->(5) . Net::AMQP::Client::Link::frame(3, 1, "hello!"), "longer than it says");
+    $talk->($header->(5), "unexpected header");
+    $talk->(Net::AMQP::Client::Link::frame(3, 1, "x"), "unexpected part");
+    $talk->($deliver . $header->(1000000000000), "max_message is");
+    $talk->($deliver . $header->(-5), "max_message is");
+    $talk->(m(1, 60, 80, core::pack("q>", 1000000000000) . core::byte(1)), "damaged");
+    $talk->(core::pack("CnN", 1, 1, 2000000000), "a frame of 2000000000 bytes");
+    $talk->(core::pack("CnN", 1, 1, 1) . "xy", "damaged frame");
+}
+
+func main() int {
+    wire();
+    mistakes();
+    behaviour();
+    return Test::done_testing();
+}

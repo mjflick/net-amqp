@@ -1,0 +1,121 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::AMQP::Client::Message - a message from RabbitMQ
+
+=head1 SYNOPSIS
+
+    use Net::AMQP::Client;
+    my $ch = Net::AMQP::Client->new()->channel();
+    my $q = $ch->queue_declare("jobs");
+    my $m = $ch->get("jobs");
+    if (defined($m)) {
+        say($m->body() . " as " . ($m->property("content_type") // "?") . " for " . $m->routing_key());
+        $m->ack();
+    }
+
+=head1 METHODS
+
+=over 4
+
+=item body()
+
+The bytes. Text is usually UTF-8: C<utf8::decode> makes characters of it.
+
+=item property(NAME), properties(), headers()
+
+One of content_type, content_encoding, delivery_mode, priority, correlation_id, reply_to, expiration, message_id, timestamp, type,
+user_id, app_id, or undef; all of them as a hash reference; and the table of headers as a hash reference.
+
+=item exchange(), routing_key(), redelivered(), delivery_tag(), consumer_tag()
+
+=item ack()
+
+It is done: the server forgets the message.
+
+=item reject()
+
+It cannot be done: the server drops the message or gives it to the dead letter exchange.
+
+=item requeue()
+
+Somebody else shall try: the server puts it back into the queue. A message that fails everywhere goes round like this without end.
+
+=item reply(BODY, %properties)
+
+Publishes an answer to C<reply_to> with the same C<correlation_id>.
+
+=item return_code(), return_text()
+
+For messages that came back (L<Net::AMQP::Client::Channel/returned>): why.
+
+=back
+
+A message can be answered once (ack, reject or requeue), and only on the channel it came from; messages from C<no_ack> not at all. All
+else is thrown.
+
+=head1 SEE ALSO
+
+L<Net::AMQP::Client>, L<Net::AMQP::Client::Channel>
+
+=cut
+
+package Net::AMQP::Client::Message;
+
+use Net::AMQP::Client::Wire;
+
+func new(str $class, scalar $raw, scalar $channel) scalar {
+    my hash %s = ("m" => $raw, "channel" => $channel, "done" => 0);
+    return bless(\%s, $class);
+}
+
+func body(scalar $self) str { return $self->{"m"}->{"body"}; }
+func properties(scalar $self) scalar { return $self->{"m"}->{"props"}; }
+func headers(scalar $self) scalar { return $self->{"m"}->{"props"}->{"headers"} // {}; }
+func exchange(scalar $self) str { return $self->{"m"}->{"exchange"}; }
+func routing_key(scalar $self) str { return $self->{"m"}->{"key"}; }
+func redelivered(scalar $self) int { return $self->{"m"}->{"redelivered"} // 0; }
+func delivery_tag(scalar $self) scalar { return $self->{"m"}->{"tag"}; }
+func consumer_tag(scalar $self) scalar { return $self->{"m"}->{"consumer"}; }
+func return_code(scalar $self) scalar { return $self->{"m"}->{"code"}; }
+func return_text(scalar $self) scalar { return $self->{"m"}->{"text"}; }
+
+func property(scalar $self, str $name) scalar {
+    foreach my str $n (Net::AMQP::Client::Wire::property_names()) { if ($n eq $name) { return $self->{"m"}->{"props"}->{$name}; } }
+    throw "Net::AMQP::Client: messages have no property '" . $name . "'";
+}
+
+private func settle(scalar $self, str $what) void {
+    if (!defined($self->{"m"}->{"tag"})) { throw "Net::AMQP::Client: " . $what . ": this message came back, it was not delivered"; }
+    if ($self->{"m"}->{"no_ack"}) { throw "Net::AMQP::Client: " . $what . ": it was fetched with no_ack"; }
+    if ($self->{"done"}) { throw "Net::AMQP::Client: " . $what . ": this message has been answered already"; }
+    if ($what eq "ack") { $self->{"channel"}->ack($self->{"m"}->{"tag"}); } else { $self->{"channel"}->nack($self->{"m"}->{"tag"}, $what eq "requeue" ? 1 : 0); }
+    $self->{"done"} = 1;
+}
+
+func ack(scalar $self) void { settle($self, "ack"); }
+func reject(scalar $self) void { settle($self, "reject"); }
+func requeue(scalar $self) void { settle($self, "requeue"); }
+
+func reply(scalar $self, scalar $body, hash %p) scalar {
+    my $to = $self->{"m"}->{"props"}->{"reply_to"};
+    if (!defined($to) || $to eq "") { throw "Net::AMQP::Client: reply: the message has no reply_to"; }
+    if (!exists($p{"correlation_id"}) && defined($self->{"m"}->{"props"}->{"correlation_id"})) { $p{"correlation_id"} = $self->{"m"}->{"props"}->{"correlation_id"}; }
+    return $self->{"channel"}->publish("", $to, $body, %p);
+}

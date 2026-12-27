@@ -1,0 +1,9 @@
+[package]
+name = "net-amqp"
+version = "1.0.0"
+description = "Client for RabbitMQ (AMQP 0-9-1): publish with confirms, consume, acknowledge, prefetch, heartbeats, TLS"
+license = "GPL-2.0"
+keywords = ["amqp", "rabbitmq", "queue", "messaging"]
+owners = ["mjflick"]
+
+[dependencies]

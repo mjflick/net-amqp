@@ -1,0 +1,311 @@
+/*
+ This file is part of net-amqp, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Net::AMQP::Client - talk to RabbitMQ
+
+=head1 SYNOPSIS
+
+    use Net::AMQP::Client;
+
+    my $amqp = Net::AMQP::Client->new(host => "localhost", user => "guest", password => "guest");
+    my $ch = $amqp->channel();
+    $ch->queue_declare("mails", durable => 1);
+    $ch->publish_confirmed("", "mails", "to: someone", persistent => 1, content_type => "text/plain");
+
+    # a worker
+    $ch->qos(10);
+    $ch->consume("mails", on_message => func ($m) {
+        say("mail " . $m->body());
+        $m->ack();
+        $amqp->stop();        # a real one would go on
+    });
+    $amqp->run();
+    $amqp->close();
+
+=head1 DESCRIPTION
+
+A client for AMQP 0-9-1, the protocol of RabbitMQ. This object is the connection; the work is done with channels, see
+L<Net::AMQP::Client::Channel>, and what comes in is a L<Net::AMQP::Client::Message>.
+
+What goes wrong is thrown as a text that begins with "Net::AMQP::Client: ". After an error of the connection everything on it
+throws; make a new one. There is no reconnect by itself: a program has to declare its queues and consumers again, and what was not
+confirmed may or may not have arrived.
+
+=head2 Connection
+
+=over 4
+
+=item Net::AMQP::Client->new(%o)
+
+    host         localhost
+    port         5672, with TLS 5671
+    user         guest
+    password     guest
+    vhost        /
+    uri          "amqp://user:password@host:port/vhost" or "amqps://..", with %xx for special characters, in place of the above
+    tls          1, or a hash reference with options of IO::Socket::SSL: SSL_ca_file, SSL_cert_file, SSL_key_file ..
+    timeout      seconds for connecting, sending and answers of the server (30)
+    heartbeat    seconds (60); 0 turns it off. The server may want less
+    name         shown in the management pages
+    max_message  bytes of the largest message that is accepted (134217728)
+
+For TLS the program must say C<use IO::Socket::SSL;>. The certificate is checked, unless you turn that off
+with C<SSL_verify_mode =E<gt> 0>.
+
+=item channel()
+
+A new channel. They are cheap; one for publishing and one for each consumer is usual.
+
+=item wait(SECONDS)
+
+Handles what has come for consumers with C<on_message>, waits for at most so many seconds if there is nothing, and gives the number of messages handled. An exception in
+the function comes out here, and the message stays unanswered.
+
+=item run()
+
+The same without end, until stop() is called or there is no such consumer any more.
+
+=item stop()
+
+=item keep_alive()
+
+=item is_open(), blocked()
+
+blocked() is the reason if the server takes no messages now because it has too little memory or disk, else undef.
+
+=item server()
+
+What the server says about itself: C<product>, C<version> and more.
+
+=item close()
+
+=back
+
+=head2 Heartbeats
+
+Client and server tell each other every few seconds that they are there. This library has no thread for that: it happens while one of its methods runs. If your program does something else for longer than the
+heartbeat, the server hangs up and gives the messages to others. Call C<keep_alive()> in between, or use a longer heartbeat.
+
+=head2 Values
+
+=over 4
+
+=item Net::AMQP::Client::boolean(X), Net::AMQP::Client::timestamp(SECONDS)
+
+For arguments and headers where the server or others want just this type.
+
+=back
+
+=head1 LIMITS
+
+No threads: a connection belongs to one thread, and after a fork to one process. Login with a password only. Streams and AMQP 1.0 are other
+protocols; streams can be read as queues, with C<qos> and C<x-stream-offset>.
+
+=head1 SEE ALSO
+
+L<Net::AMQP::Client::Channel>, L<Net::AMQP::Client::Message>, L<https://www.rabbitmq.com/amqp-0-9-1-reference>
+
+=cut
+
+package Net::AMQP::Client;
+
+version "1.0.0";
+
+use IO::Socket;
+use IO::Socket::IP;
+use URI::Escape;
+use Net::AMQP::Client::Wire;
+use Net::AMQP::Client::Link;
+use Net::AMQP::Client::Message;
+use Net::AMQP::Client::Channel;
+
+private func problem(str $why) void { throw "Net::AMQP::Client: " . $why; }
+
+private func typed(str $type, int $v) scalar {
+    my hash %h = ("type" => $type, "value" => $v);
+    return bless(\%h, "Net::AMQP::Client::Typed");
+}
+
+func boolean(scalar $v) scalar { return typed("t", $v ? 1 : 0); }
+
+func timestamp(scalar $v) scalar {
+    if (!defined($v) || "" . $v !~ /^\d{1,18}$/) { problem("timestamp needs a number of seconds"); }
+    return typed("T", int($v));
+}
+
+private func limit_of(scalar $v, str $what, int $min, int $max) num {
+    if (!defined($v) || "" . $v !~ /^\d+(?:\.\d+)?$/ || $v < $min || $v > $max) { problem($what . " must be a number from " . $min . " to " . $max . ", not '" . ($v // "undef") . "'"); }
+    return $v + 0;
+}
+
+private func from_uri(scalar $o) void {
+    my str $u = "" . $o->{"uri"};
+    delete($o->{"uri"});
+    foreach my str $k ("host", "port", "user", "password", "vhost") { if (exists($o->{$k})) { problem("give uri or " . $k . ", not both"); } }
+    if ($u !~ m{^(amqps?)://(?:([^:@/]*)(?::([^@/]*))?@)?(\[[0-9a-fA-F:.]+\]|[^:/?#\[\]]*)(?::(\d+))?(?:/([^/?#]*))?$}) { problem("the uri does not look like amqp://user:password@host:port/vhost"); }
+    my array @p = ($1, $2, $3, $4, $5, $6);
+    if ($p[0] eq "amqps" && !$o->{"tls"}) { $o->{"tls"} = 1; }
+    if ($p[0] eq "amqp" && $o->{"tls"}) { problem("tls needs an uri with amqps://"); }
+    if (defined($p[1])) { $o->{"user"} = URI::Escape::uri_unescape($p[1]); }
+    if (defined($p[2])) { $o->{"password"} = URI::Escape::uri_unescape($p[2]); }
+    if (defined($p[3]) && $p[3] ne "") { $o->{"host"} = $p[3]; $o->{"host"} =~ s/^\[(.*)\]$/$1/; }
+    if (defined($p[4])) { $o->{"port"} = $p[4]; }
+    if (defined($p[5]) && $p[5] ne "") { $o->{"vhost"} = URI::Escape::uri_unescape($p[5]); }
+}
+
+private func secure(scalar $sock, str $host, scalar $tls, num $timeout) scalar {
+    my scalar $class = "IO::Socket::SSL";
+    my int $there = 0;
+    try { $class->errstr(); $there = 1; } catch ($e) { $there = 0; }
+    if (!$there) { problem("for tls the program must say: use IO::Socket::SSL;"); }
+    my hash %o = ("SSL_hostname" => $host, "SSL_verifycn_name" => $host, "SSL_verify_mode" => 1, "Timeout" => $timeout);
+    if (ref($tls) eq "HASH") { foreach my str $k (keys(%{$tls})) { $o{$k} = $tls->{$k}; } }
+    elsif (ref($tls)) { problem("tls must be 1 or a reference to a hash"); }
+    my $s = $class->start_SSL($sock, %o);
+    if (!defined($s)) { problem("no TLS with " . $host . ": " . $class->errstr()); }
+    return $s;
+}
+
+func new(str $class, hash %o) scalar {
+    if (defined($o{"uri"})) { from_uri(\%o); }
+    my hash %known = map { $_ => 1; } ("host", "port", "user", "password", "vhost", "tls", "timeout", "heartbeat", "name", "max_message");
+    foreach my str $k (keys(%o)) { if (!exists($known{$k})) { problem("new has no option '" . $k . "'"); } }
+    my str $host = "" . ($o{"host"} // "localhost");
+    my int $port = int(limit_of($o{"port"} // ($o{"tls"} ? 5671 : 5672), "port", 1, 65535));
+    my num $timeout = limit_of($o{"timeout"} // 30, "timeout", 0, 86400);
+    if ($timeout == 0) { problem("timeout must be more than 0"); }
+    my int $beat = int(limit_of($o{"heartbeat"} // 60, "heartbeat", 0, 65535));
+    my int $max = int(limit_of($o{"max_message"} // 134217728, "max_message", 1, 4294967296));
+    my str $user = "" . ($o{"user"} // "guest");
+    my str $password = "" . ($o{"password"} // "guest");
+    if (index($user . $password, "\0") >= 0) { problem("user and password cannot have NUL bytes"); }
+    my $sock = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => $timeout);
+    if (!defined($sock)) { problem("cannot connect to " . $host . " port " . $port . ": " . IO::Socket::errstr()); }
+    core::setsockopt($sock->handle(), 6, 1, 1);
+    if ($o{"tls"}) { $sock = secure($sock, $host, $o{"tls"}, $timeout); }
+    my $l = Net::AMQP::Client::Link->new($sock, timeout => $timeout, max_message => $max);
+    my hash %s = ("link" => $l, "stop" => 0, "open" => {});
+    $l->write(core::pack("a4CCCC", "AMQP", 0, 0, 9, 1));
+    my $r = $l->call(undef, "", 655370)->[1];
+    my int $version = Net::AMQP::Client::Wire::read_number($r, 2);
+    $s{"server"} = Net::AMQP::Client::Wire::read_table($r);
+    my str $ways = " " . Net::AMQP::Client::Wire::read_long_text($r) . " ";
+    if ($version != 9) { $l->broken("the server speaks another version of AMQP"); }
+    if (index($ways, " PLAIN ") < 0) { $l->broken("the server allows no login with a password (it has" . $ways . ")"); }
+    my hash %can = map { $_ => boolean(1); } ("publisher_confirms", "consumer_cancel_notify", "basic.nack", "connection.blocked", "authentication_failure_close", "exchange_exchange_bindings");
+    my hash %me = ("product" => "Net::AMQP::Client", "version" => "1.0.0", "platform" => "Strada", "capabilities" => \%can);
+    if (defined($o{"name"})) { $me{"connection_name"} = "" . $o{"name"}; }
+    $l->write(Net::AMQP::Client::Link::method(0, 10, 11, Net::AMQP::Client::Wire::table(\%me) . Net::AMQP::Client::Wire::short_text("PLAIN") . Net::AMQP::Client::Wire::long_text("\0" . $user . "\0" . $password) . Net::AMQP::Client::Wire::short_text("en_US")));
+    $r = $l->call(undef, "", 655390)->[1];
+    my int $channels = Net::AMQP::Client::Wire::read_number($r, 2);
+    my int $frame = Net::AMQP::Client::Wire::read_number($r, 4);
+    my int $theirs = Net::AMQP::Client::Wire::read_number($r, 2);
+    if ($channels > 0 && $channels < $l->{"channel_max"}) { $l->{"channel_max"} = $channels; }
+    if ($frame > 0 && $frame < $l->{"frame_max"}) { $l->{"frame_max"} = $frame < 4096 ? 4096 : $frame; }
+    if ($beat && $theirs && $theirs < $beat) { $beat = $theirs; }
+    $l->write(Net::AMQP::Client::Link::method(0, 10, 31, core::pack("nNn", $l->{"channel_max"}, $l->{"frame_max"}, $beat)));
+    $l->{"heartbeat"} = $beat;
+    $l->call(undef, Net::AMQP::Client::Link::method(0, 10, 40, Net::AMQP::Client::Wire::short_text($o{"vhost"} // "/", "vhost") . core::byte(0) . core::byte(0)), 655401);
+    return bless(\%s, $class);
+}
+
+func channel(scalar $self) scalar {
+    my $l = $self->{"link"};
+    $l->check();
+    my int $n = 1;
+    while (exists($l->{"channels"}->{$n})) { $n++; }
+    if ($n > $l->{"channel_max"}) { problem("there are " . $l->{"channel_max"} . " channels open already"); }
+    my $c = $l->add_channel($n);
+    $l->call($c, Net::AMQP::Client::Link::method($n, 20, 10, core::byte(0)), 1310731);
+    return Net::AMQP::Client::Channel->new($l, $c);
+}
+
+func is_open(scalar $self) int { return $self->{"link"}->{"open"}; }
+func blocked(scalar $self) scalar { return $self->{"link"}->{"blocked"}; }
+func server(scalar $self) scalar { return $self->{"server"}; }
+func stop(scalar $self) void { $self->{"stop"} = 1; }
+
+func keep_alive(scalar $self) void {
+    $self->{"link"}->check();
+    while ($self->{"link"}->step(0)) { }
+}
+
+# all messages that are here for functions; how many
+private func hand_out(scalar $self) int {
+    my $l = $self->{"link"};
+    my int $n = 0;
+    if (defined($l->{"lost"})) {
+        my str $why = $l->{"lost"};
+        $l->{"lost"} = undef;
+        problem("the server closed a channel with a consumer: " . $why);
+    }
+    foreach my $c (values(%{$l->{"channels"}})) {
+        if (!scalar(@{$c->{"inbox"}})) { next; }
+        my $ch = Net::AMQP::Client::Channel->new($l, $c);
+        while (!$self->{"stop"} && defined(my $p = $ch->pick(1))) {
+            $n++;
+            $p->[1]->($p->[0]);
+            $l->keep_alive();
+        }
+    }
+    return $n;
+}
+
+private func has_functions(scalar $self) int {
+    foreach my $c (values(%{$self->{"link"}->{"channels"}})) { foreach my $w (values(%{$c->{"consumers"}})) { if (defined($w->{"code"}) && !$w->{"ended"}) { return 1; } } }
+    return 0;
+}
+
+func wait(scalar $self, scalar $seconds) int {
+    my $l = $self->{"link"};
+    my int $until = core::mono_ms() + int(limit_of($seconds, "wait", 0, 1000000000) * 1000);
+    $self->{"stop"} = 0;
+    my int $first = 1;
+    while (1) {
+        my int $n = hand_out($self);
+        if ($n || $self->{"stop"}) { return $n; }
+        my int $left = $until - core::mono_ms();
+        if ($left <= 0 && !$first) { return 0; }
+        $first = 0;
+        $l->step($left < 0 ? 0 : $left);
+        while ($l->{"open"} && $l->step(0)) { }
+    }
+    return 0;
+}
+
+func run(scalar $self) void {
+    $self->{"stop"} = 0;
+    while (!$self->{"stop"}) {
+        if (!hand_out($self)) {
+            if (!has_functions($self)) { return; }
+            if ($self->{"stop"}) { return; }
+            $self->{"link"}->step(60000);
+        }
+    }
+}
+
+func close(scalar $self) void {
+    my $l = $self->{"link"};
+    if (!$l->{"open"}) { return; }
+    try { $l->call(undef, Net::AMQP::Client::Link::method(0, 10, 50, core::pack("n", 200) . core::byte(0) . core::pack("nn", 0, 0)), 655411); }
+    catch ($e) { if ($l->{"open"}) { throw $e; } return; }
+    $l->{"open"} = 0;
+    foreach my $c (values(%{$l->{"channels"}})) { $c->{"open"} = 0; }
+    $l->{"sock"}->close();
+}
